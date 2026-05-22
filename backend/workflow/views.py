@@ -11,10 +11,11 @@
 #     User, Claim, ClaimStatus, ClaimStatusHistory, 
 #     ReviewerComment, AuditLog, Evidence, EvidenceFlag, PostFinalizationAdjustment
 # )
+# # Added ClaimStatusHistorySerializer to the import block below
 # from workflow.serializers import (
 #     UserSerializer, ClaimSerializer, EvidenceSerializer, 
 #     EvidenceFlagSerializer, ReviewerCommentSerializer, AuditLogSerializer,
-#     PostFinalizationAdjustmentSerializer
+#     PostFinalizationAdjustmentSerializer, ClaimStatusHistorySerializer
 # )
 # from workflow.permissions import IsEmployee, IsReviewer, IsController, IsAnyRole
 
@@ -370,20 +371,46 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 from rest_framework import viewsets, status, generics
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.exceptions import APIException
 from django.db import transaction
 from django.shortcuts import get_object_or_404
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
+from django.http import FileResponse
 
 from workflow.models import (
-    User, Claim, ClaimStatus, ClaimStatusHistory, 
+    User, UserRole, Claim, ClaimStatus, ClaimStatusHistory, 
     ReviewerComment, AuditLog, Evidence, EvidenceFlag, PostFinalizationAdjustment
 )
-# Added ClaimStatusHistorySerializer to the import block below
 from workflow.serializers import (
     UserSerializer, ClaimSerializer, EvidenceSerializer, 
     EvidenceFlagSerializer, ReviewerCommentSerializer, AuditLogSerializer,
@@ -391,7 +418,15 @@ from workflow.serializers import (
 )
 from workflow.permissions import IsEmployee, IsReviewer, IsController, IsAnyRole
 
+# Custom exception to force a 409 Conflict response in DRF
+class ConflictException(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'Conflict occurred due to state validation mismatch.'
+    default_code = 'conflict'
+
 class HealthCheckView(APIView):
+    permission_classes = [IsAnyRole]
+    
     def get(self, request):
         return Response({"status": "healthy"}, status=status.HTTP_200_OK)
 
@@ -399,6 +434,7 @@ class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all()
     serializer_class = UserSerializer
 
+# Employee Views
 class EmployeeClaimView(generics.ListCreateAPIView):
     permission_classes = [IsEmployee]
     serializer_class = ClaimSerializer
@@ -413,7 +449,12 @@ class EmployeeClaimView(generics.ListCreateAPIView):
                 claim=claim,
                 actor=self.request.app_user,
                 action="CLAIM_CREATED",
-                new_value={"claim_id": str(claim.id), "status": claim.status, "amount": float(claim.amount), "description": claim.description}
+                new_value={
+                    "claim_id": str(claim.id), 
+                    "status": claim.status, 
+                    "amount": float(claim.amount), 
+                    "description": claim.description
+                }
             )
 
 class EmployeeClaimDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -426,7 +467,7 @@ class EmployeeClaimDetailView(generics.RetrieveUpdateDestroyAPIView):
     def perform_update(self, serializer):
         claim = self.get_object()
         if claim.status not in [ClaimStatus.DRAFT, ClaimStatus.CHANGES_REQUESTED]:
-            raise ValidationError("Claims can only be edited in DRAFT or CHANGES_REQUESTED status.")
+            raise ConflictException("Claims can only be edited in DRAFT or CHANGES_REQUESTED status.")
         
         old_val = {"amount": float(claim.amount), "description": claim.description}
         with transaction.atomic():
@@ -436,7 +477,10 @@ class EmployeeClaimDetailView(generics.RetrieveUpdateDestroyAPIView):
                 actor=self.request.app_user,
                 action="CLAIM_EDITED",
                 old_value=old_val,
-                new_value={"amount": float(updated_claim.amount), "description": updated_claim.description}
+                new_value={
+                    "amount": float(updated_claim.amount), 
+                    "description": updated_claim.description
+                }
             )
 
 class SubmitClaimView(APIView):
@@ -446,11 +490,17 @@ class SubmitClaimView(APIView):
         claim = get_object_or_404(Claim, id=id, employee=request.app_user)
         
         if claim.status not in [ClaimStatus.DRAFT, ClaimStatus.CHANGES_REQUESTED]:
-            return Response({"error": "Only claims in DRAFT or CHANGES_REQUESTED status can be submitted."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "Only claims in DRAFT or CHANGES_REQUESTED status can be submitted."}, 
+                status=status.HTTP_400_BAD_REQUEST
+            )
         
         ev_count = claim.evidences.count()
         if ev_count < 1:
-            return Response({"error": "A claim cannot be submitted without at least one piece of evidence attached."}, status=status.HTTP_409_CONFLICT)
+            return Response(
+                {"error": "A claim cannot be submitted without at least one piece of evidence attached."}, 
+                status=status.HTTP_409_CONFLICT
+            )
         
         old_status = claim.status
         new_status = ClaimStatus.SUBMITTED if old_status == ClaimStatus.DRAFT else ClaimStatus.RESUBMITTED
@@ -476,14 +526,29 @@ class SubmitClaimView(APIView):
             
         return Response(ClaimSerializer(claim).data, status=status.HTTP_200_OK)
 
-class EvidenceUploadView(APIView):
-    permission_classes = [IsEmployee]
+class EvidenceView(APIView):
+    permission_classes = [IsAnyRole]
     parser_classes = [MultiPartParser, FormParser]
 
+    def get(self, request, id):
+        claim = get_object_or_404(Claim, id=id)
+        if request.app_user.role == UserRole.EMPLOYEE and claim.employee != request.app_user:
+            return Response({"error": "You do not have permission to view this evidence."}, status=status.HTTP_403_FORBIDDEN)
+        
+        evidences = Evidence.objects.filter(claim_id=id)
+        serializer = EvidenceSerializer(evidences, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
     def post(self, request, id):
+        if request.app_user.role != UserRole.EMPLOYEE:
+            return Response({"error": "Only employees can upload evidence."}, status=status.HTTP_403_FORBIDDEN)
+            
         claim = get_object_or_404(Claim, id=id, employee=request.app_user)
         if claim.status not in [ClaimStatus.DRAFT, ClaimStatus.CHANGES_REQUESTED]:
-            return Response({"error": "Evidence can only be uploaded in DRAFT or CHANGES_REQUESTED state."}, status=status.HTTP_409_CONFLICT)
+            return Response(
+                {"error": "Evidence can only be uploaded in DRAFT or CHANGES_REQUESTED state."}, 
+                status=status.HTTP_409_CONFLICT
+            )
         
         file_obj = request.FILES.get('file')
         if not file_obj:
@@ -502,18 +567,25 @@ class EvidenceUploadView(APIView):
                 claim=claim,
                 actor=request.app_user,
                 action="EVIDENCE_ATTACHED",
-                new_value={"evidence_id": str(evidence.id), "file_name": evidence.file_name, "content_hash": evidence.content_hash}
+                new_value={
+                    "evidence_id": str(evidence.id), 
+                    "file_name": evidence.file_name, 
+                    "content_hash": evidence.content_hash
+                }
             )
             
         return Response(EvidenceSerializer(evidence).data, status=status.HTTP_201_CREATED)
 
-class EvidenceListView(generics.ListAPIView):
+class EvidenceDetailView(APIView):
     permission_classes = [IsAnyRole]
-    serializer_class = EvidenceSerializer
 
-    def get_queryset(self):
-        claim_id = self.kwargs.get('id')
-        return Evidence.objects.filter(claim_id=claim_id)
+    def get(self, request, id, evidence_id):
+        claim = get_object_or_404(Claim, id=id)
+        if request.app_user.role == UserRole.EMPLOYEE and claim.employee != request.app_user:
+            return Response({"error": "You do not have permission to access this evidence."}, status=status.HTTP_403_FORBIDDEN)
+        
+        evidence = get_object_or_404(Evidence, id=evidence_id, claim=claim)
+        return FileResponse(evidence.file, content_type=evidence.mime_type)
 
 class EvidenceDeleteView(APIView):
     permission_classes = [IsEmployee]
@@ -521,7 +593,10 @@ class EvidenceDeleteView(APIView):
     def delete(self, request, id, evidence_id):
         claim = get_object_or_404(Claim, id=id, employee=request.app_user)
         if claim.status not in [ClaimStatus.DRAFT, ClaimStatus.CHANGES_REQUESTED]:
-            return Response({"error": "Evidence can only be deleted in DRAFT or CHANGES_REQUESTED state."}, status=status.HTTP_409_CONFLICT)
+            return Response(
+                {"error": "Evidence can only be deleted in DRAFT or CHANGES_REQUESTED state."}, 
+                status=status.HTTP_409_CONFLICT
+            )
         
         evidence = get_object_or_404(Evidence, id=evidence_id, claim=claim)
         
@@ -539,6 +614,7 @@ class EvidenceDeleteView(APIView):
             
         return Response({"message": "Evidence removed successfully."}, status=status.HTTP_200_OK)
 
+# Reviewer Views
 class CheckEvidenceReuseView(APIView):
     permission_classes = [IsReviewer]
 
@@ -566,7 +642,11 @@ class FlagEvidenceReuseView(APIView):
                     claim=flag.primary_claim,
                     actor=request.app_user,
                     action="EVIDENCE_FLAGGED",
-                    new_value={"flag_id": str(flag.id), "evidence_id": str(flag.evidence.id), "reviewer_notes": flag.reviewer_notes}
+                    new_value={
+                        "flag_id": str(flag.id), 
+                        "evidence_id": str(flag.evidence.id), 
+                        "reviewer_notes": flag.reviewer_notes
+                    }
                 )
                 return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -584,7 +664,10 @@ class ReviewClaimDecisionView(APIView):
     def post(self, request, id):
         claim = get_object_or_404(Claim, id=id)
         if claim.status not in [ClaimStatus.SUBMITTED, ClaimStatus.RESUBMITTED]:
-            return Response({"error": "Reviewer can only review SUBMITTED or RESUBMITTED claims."}, status=status.HTTP_409_CONFLICT)
+            return Response(
+                {"error": "Reviewer can only review SUBMITTED or RESUBMITTED claims."}, 
+                status=status.HTTP_409_CONFLICT
+            )
         
         decision = request.data.get('decision')
         remarks = request.data.get('remarks', '')
@@ -594,9 +677,15 @@ class ReviewClaimDecisionView(APIView):
         
         if decision == ClaimStatus.APPROVED:
             if claim.evidences.count() < 1:
-                return Response({"error": "Claim requires at least 1 file to be approved."}, status=status.HTTP_409_CONFLICT)
+                return Response(
+                    {"error": "Claim requires at least 1 file to be approved."}, 
+                    status=status.HTTP_409_CONFLICT
+                )
             if claim.amount > 100 and claim.evidences.count() < 1:
-                return Response({"error": "Expense claims exceeding $100 require formal invoice evidence for approval."}, status=status.HTTP_409_CONFLICT)
+                return Response(
+                    {"error": "Expense claims exceeding $100 require formal invoice evidence for approval."}, 
+                    status=status.HTTP_409_CONFLICT
+                )
 
         old_status = claim.status
         with transaction.atomic():
@@ -623,7 +712,11 @@ class ReviewClaimDecisionView(APIView):
                 actor=request.app_user,
                 action="CLAIM_REVIEWED",
                 old_value={"status": old_status},
-                new_value={"status": decision, "remarks": remarks, "sufficiency_assessment": "Verified"}
+                new_value={
+                    "status": decision, 
+                    "remarks": remarks, 
+                    "sufficiency_assessment": "Verified"
+                }
             )
             
         return Response(ClaimSerializer(claim).data, status=status.HTTP_200_OK)
@@ -659,6 +752,7 @@ class ClaimsHistoryView(generics.ListAPIView):
     def get_queryset(self):
         return ClaimStatusHistory.objects.filter(claim_id=self.kwargs.get('id')).order_by('changed_at')
 
+# Controller Views
 class ControllerClaimsListView(generics.ListAPIView):
     permission_classes = [IsController]
     serializer_class = ClaimSerializer
@@ -691,7 +785,10 @@ class FinalizeClaimView(APIView):
                 actor=request.app_user,
                 action="CLAIM_FINALIZED",
                 old_value={"status": old_status},
-                new_value={"status": ClaimStatus.FINALIZED, "finalized_at": str(claim.finalized_at)}
+                new_value={
+                    "status": ClaimStatus.FINALIZED, 
+                    "finalized_at": str(claim.finalized_at)
+                }
             )
             
         return Response(ClaimSerializer(claim).data, status=status.HTTP_200_OK)
